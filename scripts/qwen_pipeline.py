@@ -43,6 +43,10 @@ def main():
                         help='JSON file containing the user-approved prompt')
     parser.add_argument('--timeout', type=int, default=None,
                         help='generation timeout in seconds (default: h3_run.py default)')
+    parser.add_argument('--model', default=None,
+                        help='H3 diffusion model filename for the UNETLoader node '
+                             '(e.g. minimax_h3_ref2va_pruned_int8_convrot.safetensors; '
+                             'required when the design uses refs)')
     args = parser.parse_args()
 
     design_path = os.path.abspath(args.design_file)
@@ -86,6 +90,11 @@ def main():
     if isinstance(design.get('lora_strength'), (int, float)) \
             and not 0 <= design['lora_strength'] <= 2:
         parser.error('lora_strength must be between 0 and 2')
+    model = design.get('model')
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        parser.error('model must be a non-empty string (H3 diffusion model filename)')
+    if model is not None:
+        command.extend(['--model', model])
 
     # ---- image fields ----
     # video frame count: length snapped up to the model's 17k+5 grid
@@ -134,9 +143,19 @@ def main():
         for i, ref in enumerate(refs):
             command.extend(['--ref', image_path(ref, f'refs[{i}]')])
 
-    if refs and (first_frame is not None or last_frame is not None
-                 or keyframes is not None):
-        parser.error('refs cannot be combined with first_frame/last_frame/keyframes')
+    # refs and anchors may be combined: refs go to ReferenceToVideo slots
+    # (identity/style/scene), anchors stay on the keyframe channel. Total
+    # reference slots = refs + anchor images, capped at 9.
+    anchor_count = ((1 if first_frame is not None else 0)
+                    + (1 if last_frame is not None else 0)
+                    + (len(keyframes) if keyframes else 0))
+    if refs and len(refs) + anchor_count > 9:
+        parser.error(f'reference slots total 9 (ref_image_0..8): refs {len(refs)} + '
+                     f'anchor images {anchor_count} exceeds the cap')
+    if refs and model is None:
+        parser.error('refs require the "model" field (H3 diffusion model filename, '
+                     'e.g. minimax_h3_ref2va_pruned_int8_convrot.safetensors) because '
+                     'the ReferenceToVideo path needs the ref2va checkpoint')
     if args.timeout is not None:
         command.extend(['--timeout', str(args.timeout)])
 

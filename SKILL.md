@@ -35,6 +35,7 @@ agent_created: true
   "height": 432,
   "lora_strength": 1.0,
   "prefix": "H3_run",
+  "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
   "first_frame": "C:\\abs\\path\\first.png",
   "last_frame": "C:\\abs\\path\\last.png",
   "keyframes": [{"path": "C:\\abs\\path\\mid.png", "frame_idx": 24}],
@@ -42,7 +43,7 @@ agent_created: true
 }
 ```
 
-四个图片字段全部可选，均为绝对路径，支持 png/jpg/jpeg/webp。`refs` 与 `first_frame`/`last_frame`/`keyframes` 互斥（参考图模式会整体替换 H3 条件节点）。无图片时省略即可。
+四个图片字段全部可选，均为绝对路径，支持 png/jpg/jpeg/webp。`refs` 与 `first_frame`/`last_frame`/`keyframes` **可自由组合**（参考图进 `MiniMaxH3ReferenceToVideo` 槽位，锚点类仍走 keyframe 通道），参考图槽位总数 = refs + 锚点类图片数，上限 9。`model` 仅在用到 `refs` 时必填（ref2va 扩散模型文件名，见 Image Inputs 的模型说明）。无图片时省略即可。
 
 - 同时创建同任务名的 `.cmd` 启动文件。它只调用本 Skill 的 `scripts/qwen_pipeline.py --design-file "<JSON 的绝对路径>"`，不可在 `.cmd` 中加入服务切换、停止进程或生成以外命令。用工作区中可用的 Python 命令调用固定 runner，不要嵌入或执行模型生成的任意 Python 代码。
 - 确认 JSON 可解析、字段与定稿一致、启动文件里的 JSON 路径准确。回复用户文件路径，并明确当前仍在设计阶段，尚未提交 ComfyUI 任务。
@@ -74,7 +75,7 @@ agent_created: true
 
 ## Image Inputs
 
-用户在会话窗口传图或给出本地路径时，按以下规则处理。图片共四种用途，可组合首帧+尾帧，或首尾帧+多个关键帧；参考图与它们互斥。
+用户在会话窗口传图或给出本地路径时，按以下规则处理。图片共四种用途，可任意组合：首帧+尾帧、首尾帧+多个关键帧、**参考图+首尾帧/关键帧（形象卡+首帧混用）**。参考图与锚点类图片走两条独立通道，互不冲突。
 
 ### 落盘
 
@@ -105,7 +106,16 @@ agent_created: true
 - 首帧+尾帧同时给时，两者都走 `MiniMaxH3ImageToVideo` 的输入，prompt 描述首尾之间的过渡。
 - 关键帧帧号建议：0 = 首帧、`length - 1` = 尾帧、中间值 = 场景切换点。帧号必须小于 `length`。
 - 参考图模式下 H3 节点被 `MiniMaxH3ReferenceToVideo` 替换，`<Picture i>` 的编号按 `refs` 数组顺序 1 起。参考图只缩不放大，短边超过 2048 会被缩小。
+- **混用（refs + 锚点类）**：参考图进 ref 槽位（身份/风格/场景，文本编码器可见），首帧/尾帧/关键帧仍走 keyframe 通道（时间轴硬锚点）。典型用法：形象卡放 `refs[0]`（`<Picture 1>` = 人物身份锁），首帧图放 `first_frame`（第 0 帧硬锚点）。参考图槽位总数 = refs + 锚点类图片数，上限 9。
 - 设计阶段向用户回显每张图的类型、帧号（如有关键帧）和最终 prompt，等用户确认后写入定稿 JSON。
+
+### 参考图模式的模型要求（ref2va）
+
+`refs` 走 `MiniMaxH3ReferenceToVideo`，官方模板搭配 **ref2va** 扩散模型；本机 `D:/Comfy-Desktop/ComfyUI-Shared/models/diffusion_models/` 目前只有 `minimax_h3_fl2va_pruned_int8_convrot.safetensors`（fl2va，首尾帧模式用）。用到 `refs` 时：
+
+- 设计 JSON 必须写 `model` 字段（ref2va 文件名），`qwen_pipeline.py` 据此校验并透传 `--model`。
+- 若本机没有该文件，先下载 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（约 19.5GB，HF `Comfy-Org/MiniMax-H3` 的 `diffusion_models/`）到共享模型目录，或向用户说明后改用纯锚点模式。
+- 仅首尾帧/关键帧（无 refs）时不需要 `model`，走默认 fl2va 工作流。
 
 ## Runner Contract
 
@@ -115,7 +125,7 @@ agent_created: true
 python "<Skill 目录>/scripts/qwen_pipeline.py" --design-file "<已确认 JSON 的绝对路径>"
 ```
 
-它要求 `prompt` 为非空字符串；可选参数为 `seed`、`steps`、`length`、`width`、`height`、`lora_strength`、`prefix`，以及图片字段 `first_frame`、`last_frame`、`keyframes`（`[{path, frame_idx}]`）和 `refs`（路径数组，≤9，与首尾帧/关键帧互斥）。图片路径在提交前校验存在性，缺失即报错退出。未确认的设计文件、错误 JSON、Ollama/Qwen 仍运行或 ComfyUI 未就绪时，不会提交生成。
+它要求 `prompt` 为非空字符串；可选参数为 `seed`、`steps`、`length`、`width`、`height`、`lora_strength`、`prefix`、`model`（H3 扩散模型文件名，用到 `refs` 时必填），以及图片字段 `first_frame`、`last_frame`、`keyframes`（`[{path, frame_idx}]`）和 `refs`（路径数组，≤9，可与首尾帧/关键帧混用；refs + 锚点类图片总数 ≤9）。图片路径在提交前校验存在性，缺失即报错退出。未确认的设计文件、错误 JSON、Ollama/Qwen 仍运行或 ComfyUI 未就绪时，不会提交生成。
 
 `scripts/qwen_design.json` 是旧版设计流程留下的样例文件，不是当前任务定稿，也不得作为 runner 的默认输入。每个新任务都使用单独的用户确认 JSON 文件。
 

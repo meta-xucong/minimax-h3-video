@@ -64,7 +64,7 @@ minimax-h3-video/
 1. 克隆本仓库（或下载 ZIP）：
 
 ```bash
-git clone https://github.com/<你的用户名>/minimax-h3-video.git
+git clone https://github.com/meta-xucong/minimax-h3-video.git
 ```
 
 2. 将 `minimax-h3-video/` 目录复制到 DSH 技能目录：

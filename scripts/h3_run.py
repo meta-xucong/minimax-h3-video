@@ -13,7 +13,7 @@ MiniMax H3 会话直控生成脚本
   python h3_run.py --first-frame D:\a.png   # 首帧图
   python h3_run.py --last-frame D:\b.png    # 尾帧图
   python h3_run.py --keyframe D:\c.png:24   # 关键帧图 (帧号), 可重复
-  python h3_run.py --ref D:\s1.png --ref D:\s2.png   # 场景参考图, 可重复 (与首尾帧/关键帧互斥)
+  python h3_run.py --ref D:\s1.png --ref D:\s2.png   # 场景参考图, 可重复 (可与首尾帧/关键帧混用)
 退出码: 0 成功 / 2 服务无法启动（--require-ready 下表示服务未就绪）
         / 1 提交失败 / 3 服务崩溃 / 4 超时
 """
@@ -143,15 +143,21 @@ def upload_image(path):
         return json.loads(resp.read().decode('utf-8'))['name']
 
 def apply_images(prompt, args, obj_info):
-    """把首帧/尾帧/关键帧/参考图注入 API prompt。
-    - 首尾帧: 接到 MiniMaxH3ImageToVideo 的 first_frame / last_frame
-    - 关键帧: 串联 MiniMaxH3AddGuide 节点, 最后接入 BasicGuider.positive
-    - 参考图: 替换为 MiniMaxH3ReferenceToVideo (与首尾帧/关键帧互斥)"""
+    """把首帧/尾帧/关键帧/参考图注入 API prompt。两类通道可自由组合:
+    - 锚点类 (首帧/尾帧/关键帧): 接到 MiniMaxH3ImageToVideo 的 first_frame / last_frame,
+      其余关键帧串联 MiniMaxH3AddGuide, 最后接入 BasicGuider.positive
+    - 参考类 (refs): 替换为 MiniMaxH3ReferenceToVideo, prompt 用 <Picture i> 指代
+    两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 keyframe 通道。
+    参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
     if not (args.first_frame or args.last_frame or args.keyframe or args.ref):
         return
     refs = args.ref or []
-    if refs and (args.first_frame or args.last_frame or args.keyframe):
-        raise ValueError('参考图模式与首帧/尾帧/关键帧不能同时使用')
+    # 参考槽位总数 = refs + 锚点类图片数 (每个锚点图也进一个 ref 槽位);
+    # 在任何上传/建节点之前检查, 超限不浪费上传
+    anchor_count = sum(1 for v in (args.first_frame, args.last_frame) if v) + len(args.keyframe)
+    if len(refs) + anchor_count > 9:
+        raise ValueError(f'参考图槽位共 9 个 (ref_image_0..8): refs {len(refs)} 张 + '
+                         f'锚点类图片 {anchor_count} 张, 超出上限')
     h3 = [nid for nid, d in prompt.items() if d['class_type'] == 'MiniMaxH3ImageToVideo']
     if len(h3) != 1:
         raise ValueError('工作流中 MiniMaxH3ImageToVideo 节点数量异常')
@@ -185,6 +191,8 @@ def apply_images(prompt, args, obj_info):
                   'height': h['height'], 'length': h['length'], 'ref_image_size': 'match'}
         if 'vae' in h:
             inputs['vae'] = h['vae']
+        if 'audio_vae' in h:
+            inputs['audio_vae'] = h['audio_vae']
         for key, path in zip(keys, refs):
             inputs[key] = load(path)
         prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
@@ -194,7 +202,8 @@ def apply_images(prompt, args, obj_info):
                 if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
                     d['inputs'][k] = [ref_nid, v[1]]
         del prompt[h3id]
-        return
+        # 参考模式下 latent 来源节点已换, AddGuide 的 latent 输入要跟着改
+        h3id, h = ref_nid, prompt[ref_nid]['inputs']
 
     if args.first_frame:
         h['first_frame'] = load(args.first_frame)
@@ -216,12 +225,14 @@ def apply_images(prompt, args, obj_info):
         if not guiders:
             raise ValueError('工作流中没有 BasicGuider 节点，无法接入关键帧')
         for d in guiders:
-            d['inputs']['positive'] = prev
+            # BasicGuider 的 API 输入名是 conditioning (CFGGuider 才叫 positive)
+            key = 'conditioning' if 'conditioning' in d['inputs'] else 'positive'
+            d['inputs'][key] = prev
 
 def apply_overrides(prompt, args):
     for nid, data in prompt.items():
         ct, inp = data['class_type'], data['inputs']
-        if ct == 'MiniMaxH3ImageToVideo':
+        if ct in ('MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo'):
             if args.prompt:    inp['prompt'] = args.prompt
             if args.width:     inp['width'] = args.width
             if args.height:    inp['height'] = args.height
@@ -230,6 +241,8 @@ def apply_overrides(prompt, args):
             if args.lora_strength is not None:
                 inp['strength_model'] = args.lora_strength
                 inp['strength_clip'] = args.lora_strength
+        elif ct == 'UNETLoader':
+            if args.model:     inp['unet_name'] = args.model
         elif ct == 'BasicScheduler':
             if args.steps:     inp['steps'] = args.steps
             if args.scheduler: inp['scheduler'] = args.scheduler
@@ -253,6 +266,9 @@ def main():
     ap.add_argument('--sampler', default=None, help='采样器 (默认 euler)')
     ap.add_argument('--scheduler', default=None, help='调度器 (默认 simple)')
     ap.add_argument('--lora-strength', type=float, default=None, help='LoRA 强度 model+clip 同时设置 (0-2)')
+    ap.add_argument('--model', default=None,
+                    help='H3 扩散模型文件名 (UNETLoader), 如 minimax_h3_ref2va_pruned_int8_convrot.safetensors; '
+                         '参考图模式需要 ref2va 模型')
     ap.add_argument('--prefix', default='H3_run', help='输出文件名前缀')
     ap.add_argument('--watch', action='store_true', help='实时显示采样进度')
     ap.add_argument('--first-frame', default=None, help='首帧图片本地路径')
@@ -260,7 +276,7 @@ def main():
     ap.add_argument('--keyframe', action='append', default=[], metavar='PATH:FRAME_IDX',
                     help='关键帧图片与帧号, 可重复, 如 C:\\a.png:24')
     ap.add_argument('--ref', action='append', default=[], metavar='PATH',
-                    help='场景参考图本地路径, 可重复 (最多 9 张; 与首尾帧/关键帧互斥)')
+                    help='场景参考图本地路径, 可重复 (最多 9 张; 可与首尾帧/关键帧混用)')
     ap.add_argument('--timeout', type=int, default=7200,
                     help='生成轮询超时 (默认 7200s; 1080p/240 帧实测约 47 分钟)')
     args = ap.parse_args()
@@ -295,12 +311,15 @@ def main():
         sys.exit(1)
 
     for nid, d in prompt.items():
-        if d['class_type'] == 'MiniMaxH3ImageToVideo':
+        if d['class_type'] in ('MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo'):
             i = d['inputs']
-            print(f"prompt: {i['prompt'][:70]}...")
+            mode = '参考模式' if d['class_type'] == 'MiniMaxH3ReferenceToVideo' else '首尾帧模式'
+            print(f"[{mode}] prompt: {i['prompt'][:70]}...")
             print(f"尺寸: {i['width']}x{i['height']}  帧数: {i['length']}")
         elif d['class_type'] == 'LoraLoader':
             print(f"LoRA: {d['inputs']['lora_name']}  强度: {d['inputs']['strength_model']}")
+        elif d['class_type'] == 'UNETLoader':
+            print(f"模型: {d['inputs']['unet_name']}")
         elif d['class_type'] == 'BasicScheduler':
             samp = next((v['inputs'].get('sampler_name') for v in prompt.values()
                          if v['class_type'] == 'KSamplerSelect'), '?')
