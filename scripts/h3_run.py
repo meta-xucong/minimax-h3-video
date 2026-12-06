@@ -176,7 +176,6 @@ def apply_images(prompt, args, obj_info):
     if refs:
         if len(refs) > 9:
             raise ValueError('参考图最多 9 张')
-        ref_nid = new_id()
         info = obj_info.get('MiniMaxH3ReferenceToVideo')
         if info is None:
             raise ValueError('本机 ComfyUI 不含 MiniMaxH3ReferenceToVideo 节点')
@@ -193,8 +192,11 @@ def apply_images(prompt, args, obj_info):
             inputs['vae'] = h['vae']
         if 'audio_vae' in h:
             inputs['audio_vae'] = h['audio_vae']
+        # 先建 LoadImage 节点 (load 内部用 new_id), 再给 ReferenceToVideo 分配 id,
+        # 否则两者会拿到同一个 id, LoadImage 被 ReferenceToVideo 覆盖
         for key, path in zip(keys, refs):
             inputs[key] = load(path)
+        ref_nid = new_id()
         prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
         # 下游所有指向旧 H3 节点的连接改指向新节点 (positive 与 latent 槽位不变)
         for nid, d in prompt.items():
