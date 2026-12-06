@@ -144,11 +144,14 @@ def upload_image(path):
 
 def apply_images(prompt, args, obj_info):
     """把首帧/尾帧/关键帧/参考图注入 API prompt。两类通道可自由组合:
-    - 锚点类 (首帧/尾帧/关键帧): 接到 MiniMaxH3ImageToVideo 的 first_frame / last_frame,
-      其余关键帧串联 MiniMaxH3AddGuide, 最后接入 BasicGuider.positive
-    - 参考类 (refs): 替换为 MiniMaxH3ReferenceToVideo, prompt 用 <Picture i> 指代
-    两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 keyframe 通道。
-    参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
+    - 锚点类 (首帧/尾帧/关键帧): 统一走 MiniMaxH3AddGuide 链, 链尾接 BasicGuider
+      (first_frame=frame_idx 0, last_frame=末帧, 其余关键帧按 frame_idx 串联)
+    - 参考类 (refs): 替换为 MiniMaxH3ReferenceToVideo, prompt 用 <Picture i> 指代;
+      其 conditioning 接管 guider 的 positive, latent 仍由保留的 ImageToVideo 提供
+    # 两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 AddGuide 通道。
+    #   (有 refs 时: ReferenceToVideo 同时供 conditioning + latent, ImageToVideo 删除,
+    #    锚点图经 AddGuide 链从 ReferenceToVideo 起步 —— 官方 multiframe_reference 模板接线)
+    # 参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
     if not (args.first_frame or args.last_frame or args.keyframe or args.ref):
         return
     refs = args.ref or []
@@ -173,6 +176,17 @@ def apply_images(prompt, args, obj_info):
                        'inputs': {'image': upload_image(check_image(path))}}
         return [nid, 0]
 
+    # 锚点通道: 所有锚点图 (首帧/尾帧/关键帧) 统一走 AddGuide 链:
+    #   positive = [h3id, 0], latent = [h3id, 1]
+    #   (有 refs 时 h3id = ReferenceToVideo, 官方模板接线; 无 refs 时 = ImageToVideo)
+    # 参考通道: ReferenceToVideo 纯 ref 槽位 (身份/风格/场景), 无 first/last_frame,
+    # 其 conditioning + latent 接管下游; 混合模式下 ImageToVideo 删除
+    anchor_specs = []
+    if args.first_frame:
+        anchor_specs.append((args.first_frame, 0))
+    if args.last_frame:
+        anchor_specs.append((args.last_frame, None))  # None = 视频末帧
+    anchor_specs += args.keyframe
     if refs:
         if len(refs) > 9:
             raise ValueError('参考图最多 9 张')
@@ -198,30 +212,40 @@ def apply_images(prompt, args, obj_info):
             inputs[key] = load(path)
         ref_nid = new_id()
         prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
-        # 下游所有指向旧 H3 节点的连接改指向新节点 (positive 与 latent 槽位不变)
+        # 下游重连 (官方 multiframe_reference 模板接线, link 271/292/293/307/323):
+        # 有参考图时, conditioning 与 latent 一律改指向 ReferenceToVideo:
+        #   - positive/conditioning -> [ref_nid, 0]
+        #   - latent / latent_image -> [ref_nid, 1] (SamplerCustomAdvanced 的键是 latent_image)
+        # 原因: DiT 收到 ref_blocks 后按 ref 打包 latent (model.py _cond_video_rows),
+        # ImageToVideo 的 latent 缺少 ref 信息 -> patchify_video reshape 崩溃
         for nid, d in prompt.items():
             for k, v in d['inputs'].items():
                 if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
-                    d['inputs'][k] = [ref_nid, v[1]]
+                    if k in ('positive', 'conditioning'):
+                        d['inputs'][k] = [ref_nid, v[1]]
+                    elif k in ('latent', 'latent_image'):
+                        d['inputs'][k] = [ref_nid, v[1]]
+        # ImageToVideo 不再被消费 (锚点图走 AddGuide 链), 删除避免死节点;
+        # h 切到 ReferenceToVideo, 锚点链从 ref_nid 起步 (官方模板同款)
         del prompt[h3id]
-        # 参考模式下 latent 来源节点已换, AddGuide 的 latent 输入要跟着改
         h3id, h = ref_nid, prompt[ref_nid]['inputs']
 
-    if args.first_frame:
-        h['first_frame'] = load(args.first_frame)
-    if args.last_frame:
-        h['last_frame'] = load(args.last_frame)
-    if args.keyframe:
+    if anchor_specs:
         length = h['length']
         prev = [h3id, 0]
-        for path, idx in args.keyframe:
+        for path, idx in anchor_specs:
+            if idx is None:  # 尾帧: 取视频最后一帧 (length 已被 apply_overrides 覆盖)
+                idx = length - 1
             if not 0 <= idx < length:
                 raise ValueError(f'关键帧 frame_idx={idx} 超出视频范围 0-{length - 1}')
             nid = new_id()
             prompt[nid] = {'class_type': 'MiniMaxH3AddGuide',
                            'inputs': {'positive': prev, 'vae': h['vae'],
-                                      'latent': [h3id, 1], 'image': load(path),
+                                      'latent': [h3id, 1], 'image': None,
                                       'frame_idx': idx}}
+            # image 的 LoadImage 在 AddGuide 节点之后建, 否则 new_id 冲突
+            # (load 内部 new_id 会拿到同一个 nid, 被 AddGuide 节点覆盖)
+            prompt[nid]['inputs']['image'] = load(path)
             prev = [nid, 0]
         guiders = [d for d in prompt.values() if d['class_type'] == 'BasicGuider']
         if not guiders:
