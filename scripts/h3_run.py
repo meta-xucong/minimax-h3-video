@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+r"""
+MiniMax H3 会话直控生成脚本
+自动完成: 服务检查/启动 -> 工作流 UI->API 转换 -> 提交 -> 轮询 -> 输出视频路径
+
+用法:
+  python h3_run.py                          # 工作流默认参数
+  python h3_run.py --prompt "描述"           # 自定义提示词
+  python h3_run.py --seed 123 --steps 18 --length 56 --width 768 --height 432
+  python h3_run.py --lora-strength 0.8      # LoRA 强度 (0-2)
+  python h3_run.py --watch                  # 显示采样进度
+  python h3_run.py --prefix MYTEST          # 输出文件前缀
+  python h3_run.py --first-frame D:\a.png   # 首帧图
+  python h3_run.py --last-frame D:\b.png    # 尾帧图
+  python h3_run.py --keyframe D:\c.png:24   # 关键帧图 (帧号), 可重复
+  python h3_run.py --ref D:\s1.png --ref D:\s2.png   # 场景参考图, 可重复 (与首尾帧/关键帧互斥)
+退出码: 0 成功 / 2 服务无法启动（--require-ready 下表示服务未就绪）
+        / 1 提交失败 / 3 服务崩溃 / 4 超时
+"""
+import json, urllib.request, urllib.error, time, sys, argparse, io, os, subprocess
+
+BASE = 'http://127.0.0.1:8188'
+SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WF_PATH = os.path.join(SKILL_DIR, 'assets', 'H3_with_lora_workflow.json')
+TASK_NAME = 'ComfyUI_H3'
+OUTPUT_DIR = r'D:/Comfy-Desktop/ComfyUI-Installs/ComfyUI (1)/ComfyUI/output'
+
+CONNECTABLE = ('MODEL','CLIP','VAE','IMAGE','AUDIO','LATENT','CONDITIONING','VIDEO',
+               'NOISE','GUIDER','SAMPLER','SIGMAS','UINT8','WEAK_REF','CLIP_VISION',
+               'CONTROL_NET','UPSCALE_MODEL','CLIP_VISION_OUTPUT','AUDIO_ENCODER')
+
+def get(url, timeout=15):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+def find_video(entry):
+    """从 history 条目中提取 SaveVideo 输出文件列表"""
+    found = []
+    for node_out in entry.get('outputs', {}).values():
+        for items in node_out.values():
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and 'filename' in it:
+                        found.append((it['filename'], it.get('subfolder', ''),
+                                      it.get('type', 'output')))
+    return found
+
+def report_video(fv):
+    for fn, sub, typ in fv:
+        print(f'\n📹 {fn}')
+        print(f'   本地: {OUTPUT_DIR}/{sub}/{fn}'.replace('//', '/'))
+        print(f'   在线: {BASE}/view?filename={urllib.request.quote(fn)}'
+              f'&subfolder={urllib.request.quote(sub)}&type={typ}')
+
+def service_ready():
+    try:
+        get(f'{BASE}/system_stats', timeout=4)
+        return True
+    except Exception:
+        return False
+
+def ensure_service():
+    """服务不通则通过无触发器计划任务启动（脱离会话托管），等待就绪"""
+    if service_ready():
+        return
+    print('ComfyUI 未运行，通过计划任务启动...')
+    subprocess.run(['schtasks', '/Run', '/TN', TASK_NAME],
+                   capture_output=True, timeout=15)
+    for i in range(60):
+        time.sleep(3)
+        if service_ready():
+            print(f'✅ ComfyUI 就绪 ({(i+1)*3}s)')
+            return
+    print('❌ ComfyUI 启动超时（180s）。检查 comfyui_task.log 或手动运行: schtasks /Run /TN "ComfyUI_H3"')
+    sys.exit(2)
+
+def ui_to_api(wf, obj_info):
+    """UI 格式工作流 -> ComfyUI API prompt 格式
+    连接型 input 填 [from_node_id, from_slot]; widget 值按 schema 顺序消费 widgets_values"""
+    links = {l[0]: l for l in wf['links']}
+    prompt = {}
+    for node in wf['nodes']:
+        nid, ntype = str(node['id']), node['type']
+        info = obj_info.get(ntype)
+        if info is None:
+            raise RuntimeError(f'节点类型 {ntype} 不存在于本机 ComfyUI')
+        schema = info['input']
+        all_sec = {}
+        for sec in ('required', 'optional'):
+            all_sec.update(schema.get(sec, {}))
+        inputs = {}
+        ui_in = {i.get('name'): i.get('link') for i in node.get('inputs', [])}
+        for name, spec in all_sec.items():
+            t = spec[0] if isinstance(spec, list) else spec
+            if isinstance(t, str) and t in CONNECTABLE:
+                lid = ui_in.get(name)
+                if lid is not None:
+                    lk = links[lid]
+                    inputs[name] = [str(lk[1]), lk[2]]
+        wvs = node.get('widgets_values', [])
+        if isinstance(wvs, dict):
+            for k, v in wvs.items():
+                if k in all_sec and k not in inputs:
+                    inputs[k] = v
+        else:
+            i = 0
+            for name, spec in all_sec.items():
+                t = spec[0] if isinstance(spec, list) else spec
+                if isinstance(t, str) and t in CONNECTABLE:
+                    continue
+                if i < len(wvs):
+                    inputs[name] = wvs[i]
+                i += 1
+        prompt[nid] = {'class_type': ntype, 'inputs': inputs}
+    return prompt
+
+IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp')
+
+def check_image(path):
+    """校验本地图片路径; 返回绝对路径, 不合格则抛 ValueError"""
+    p = os.path.abspath(path)
+    if not os.path.isfile(p):
+        raise ValueError(f'图片不存在: {p}')
+    if os.path.splitext(p)[1].lower() not in IMAGE_EXTS:
+        raise ValueError(f'图片格式不支持 (仅 png/jpg/jpeg/webp): {p}')
+    return p
+
+def upload_image(path):
+    """上传到 ComfyUI input 目录 (/upload/image), 返回服务端文件名"""
+    import uuid
+    boundary = uuid.uuid4().hex
+    name = 'h3skill_' + uuid.uuid4().hex[:8] + '_' + os.path.basename(path)
+    with open(path, 'rb') as f:
+        data = f.read()
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
+            f'filename="{name}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode('utf-8') \
+        + data \
+        + (f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\n'
+           f'true\r\n--{boundary}--\r\n').encode('utf-8')
+    req = urllib.request.Request(f'{BASE}/upload/image', data=body,
+                                 headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode('utf-8'))['name']
+
+def apply_images(prompt, args, obj_info):
+    """把首帧/尾帧/关键帧/参考图注入 API prompt。
+    - 首尾帧: 接到 MiniMaxH3ImageToVideo 的 first_frame / last_frame
+    - 关键帧: 串联 MiniMaxH3AddGuide 节点, 最后接入 BasicGuider.positive
+    - 参考图: 替换为 MiniMaxH3ReferenceToVideo (与首尾帧/关键帧互斥)"""
+    if not (args.first_frame or args.last_frame or args.keyframe or args.ref):
+        return
+    refs = args.ref or []
+    if refs and (args.first_frame or args.last_frame or args.keyframe):
+        raise ValueError('参考图模式与首帧/尾帧/关键帧不能同时使用')
+    h3 = [nid for nid, d in prompt.items() if d['class_type'] == 'MiniMaxH3ImageToVideo']
+    if len(h3) != 1:
+        raise ValueError('工作流中 MiniMaxH3ImageToVideo 节点数量异常')
+    h3id = h3[0]
+    h = prompt[h3id]['inputs']
+
+    def new_id():
+        return str(max(int(k) for k in prompt) + 1)
+
+    def load(path):
+        nid = new_id()
+        prompt[nid] = {'class_type': 'LoadImage',
+                       'inputs': {'image': upload_image(check_image(path))}}
+        return [nid, 0]
+
+    if refs:
+        if len(refs) > 9:
+            raise ValueError('参考图最多 9 张')
+        ref_nid = new_id()
+        info = obj_info.get('MiniMaxH3ReferenceToVideo')
+        if info is None:
+            raise ValueError('本机 ComfyUI 不含 MiniMaxH3ReferenceToVideo 节点')
+        schema = {}
+        for sec in ('required', 'optional'):
+            schema.update(info['input'].get(sec, {}))
+        keys = sorted(k for k in schema if k.startswith('ref_images.'))
+        if len(keys) < len(refs):
+            # 动态输入键名未从 object_info 解析出时, 按 ComfyUI autogrow 约定回退
+            keys = [f'ref_images.ref_image_{i}' for i in range(len(refs))]
+        inputs = {'clip': h['clip'], 'prompt': h['prompt'], 'width': h['width'],
+                  'height': h['height'], 'length': h['length'], 'ref_image_size': 'match'}
+        if 'vae' in h:
+            inputs['vae'] = h['vae']
+        for key, path in zip(keys, refs):
+            inputs[key] = load(path)
+        prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
+        # 下游所有指向旧 H3 节点的连接改指向新节点 (positive 与 latent 槽位不变)
+        for nid, d in prompt.items():
+            for k, v in d['inputs'].items():
+                if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
+                    d['inputs'][k] = [ref_nid, v[1]]
+        del prompt[h3id]
+        return
+
+    if args.first_frame:
+        h['first_frame'] = load(args.first_frame)
+    if args.last_frame:
+        h['last_frame'] = load(args.last_frame)
+    if args.keyframe:
+        length = h['length']
+        prev = [h3id, 0]
+        for path, idx in args.keyframe:
+            if not 0 <= idx < length:
+                raise ValueError(f'关键帧 frame_idx={idx} 超出视频范围 0-{length - 1}')
+            nid = new_id()
+            prompt[nid] = {'class_type': 'MiniMaxH3AddGuide',
+                           'inputs': {'positive': prev, 'vae': h['vae'],
+                                      'latent': [h3id, 1], 'image': load(path),
+                                      'frame_idx': idx}}
+            prev = [nid, 0]
+        guiders = [d for d in prompt.values() if d['class_type'] == 'BasicGuider']
+        if not guiders:
+            raise ValueError('工作流中没有 BasicGuider 节点，无法接入关键帧')
+        for d in guiders:
+            d['inputs']['positive'] = prev
+
+def apply_overrides(prompt, args):
+    for nid, data in prompt.items():
+        ct, inp = data['class_type'], data['inputs']
+        if ct == 'MiniMaxH3ImageToVideo':
+            if args.prompt:    inp['prompt'] = args.prompt
+            if args.width:     inp['width'] = args.width
+            if args.height:    inp['height'] = args.height
+            if args.length:    inp['length'] = args.length
+        elif ct == 'LoraLoader':
+            if args.lora_strength is not None:
+                inp['strength_model'] = args.lora_strength
+                inp['strength_clip'] = args.lora_strength
+        elif ct == 'BasicScheduler':
+            if args.steps:     inp['steps'] = args.steps
+            if args.scheduler: inp['scheduler'] = args.scheduler
+        elif ct == 'KSamplerSelect':
+            if args.sampler:   inp['sampler_name'] = args.sampler
+        elif ct == 'RandomNoise':
+            if args.seed is not None: inp['noise_seed'] = args.seed
+        elif ct == 'SaveVideo':
+            inp['filename_prefix'] = args.prefix
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--prompt', default=None, help='视频内容描述')
+    ap.add_argument('--require-ready', action='store_true',
+                    help='服务未就绪时退出，不自动启动 ComfyUI')
+    ap.add_argument('--width', type=int, default=None, help='宽度 (默认 768)')
+    ap.add_argument('--height', type=int, default=None, help='高度 (默认 432)')
+    ap.add_argument('--length', type=int, default=None, help='帧数 (默认 56 = 2.3s@24fps)')
+    ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--steps', type=int, default=None, help='采样步数 (默认 18)')
+    ap.add_argument('--sampler', default=None, help='采样器 (默认 euler)')
+    ap.add_argument('--scheduler', default=None, help='调度器 (默认 simple)')
+    ap.add_argument('--lora-strength', type=float, default=None, help='LoRA 强度 model+clip 同时设置 (0-2)')
+    ap.add_argument('--prefix', default='H3_run', help='输出文件名前缀')
+    ap.add_argument('--watch', action='store_true', help='实时显示采样进度')
+    ap.add_argument('--first-frame', default=None, help='首帧图片本地路径')
+    ap.add_argument('--last-frame', default=None, help='尾帧图片本地路径')
+    ap.add_argument('--keyframe', action='append', default=[], metavar='PATH:FRAME_IDX',
+                    help='关键帧图片与帧号, 可重复, 如 C:\\a.png:24')
+    ap.add_argument('--ref', action='append', default=[], metavar='PATH',
+                    help='场景参考图本地路径, 可重复 (最多 9 张; 与首尾帧/关键帧互斥)')
+    ap.add_argument('--timeout', type=int, default=7200,
+                    help='生成轮询超时 (默认 7200s; 1080p/240 帧实测约 47 分钟)')
+    args = ap.parse_args()
+
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+
+    if args.require_ready:
+        if not service_ready():
+            print('❌ ComfyUI 尚未就绪；请使用 8199 控制台完成手动切换。')
+            sys.exit(2)
+    else:
+        ensure_service()
+
+    with open(WF_PATH, encoding='utf-8') as f:
+        wf = json.load(f)
+    obj_info = get(f'{BASE}/object_info')
+    prompt = ui_to_api(wf, obj_info)
+    apply_overrides(prompt, args)
+    # 解析 --keyframe PATH:IDX (Windows 盘符含冒号, 从右侧切分)
+    keyframes = []
+    for kf in args.keyframe:
+        path, _, idx = kf.rpartition(':')
+        if not path or not idx.lstrip('-').isdigit():
+            print(f'❌ --keyframe 格式应为 PATH:FRAME_IDX, 实际: {kf}')
+            sys.exit(1)
+        keyframes.append((path, int(idx)))
+    args.keyframe = keyframes
+    try:
+        apply_images(prompt, args, obj_info)
+    except ValueError as e:
+        print(f'❌ 图片参数错误: {e}')
+        sys.exit(1)
+
+    for nid, d in prompt.items():
+        if d['class_type'] == 'MiniMaxH3ImageToVideo':
+            i = d['inputs']
+            print(f"prompt: {i['prompt'][:70]}...")
+            print(f"尺寸: {i['width']}x{i['height']}  帧数: {i['length']}")
+        elif d['class_type'] == 'LoraLoader':
+            print(f"LoRA: {d['inputs']['lora_name']}  强度: {d['inputs']['strength_model']}")
+        elif d['class_type'] == 'BasicScheduler':
+            samp = next((v['inputs'].get('sampler_name') for v in prompt.values()
+                         if v['class_type'] == 'KSamplerSelect'), '?')
+            print(f"参数: {samp} / {d['inputs']['steps']} steps / {d['inputs']['scheduler']}")
+        elif d['class_type'] == 'RandomNoise':
+            print(f"seed: {d['inputs']['noise_seed']}")
+
+    payload = json.dumps({'prompt': prompt, 'client_id': 'h3-skill'}).encode('utf-8')
+    req = urllib.request.Request(f'{BASE}/prompt', data=payload,
+                                 headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        print(f'\n❌ HTTP {e.code}:')
+        print(e.read().decode('utf-8', errors='replace')[:1500])
+        sys.exit(1)
+    if 'prompt_id' not in result:
+        print('❌ 提交失败:', json.dumps(result, ensure_ascii=False)[:800])
+        sys.exit(1)
+    pid = result['prompt_id']
+    print(f'\n✅ 已受理  prompt_id={pid}\n⏳ 生成中...')
+
+    start = time.time()
+    last_pct = -1
+    fails = 0          # 轮询连续失败计数
+    down_since = None  # 服务持续不可达的起始时间
+    DOWN_LIMIT = 300   # 持续不可达超过 5 分钟才判定服务崩溃
+    while True:
+        time.sleep(4)
+        try:
+            h = get(f'{BASE}/history/{pid}', timeout=30)
+            fails = 0
+            down_since = None
+        except Exception:
+            fails += 1
+            # 生成期间 ComfyUI 的 HTTP 接口可能因 GPU 满载而超时, 单次失败不致命
+            if fails < 3:
+                continue
+            if down_since is None:
+                down_since = time.time()
+            if time.time() - down_since > DOWN_LIMIT:
+                print('\n❌ 连接中断超过 5 分钟——ComfyUI 服务可能崩溃。'
+                      '重启: schtasks /Run /TN "ComfyUI_H3"')
+                sys.exit(3)
+            print(f'\n⚠️ 轮询连续失败 ({fails} 次), 等待服务恢复...')
+            continue
+        if pid not in h:
+            if fails:
+                continue
+            # 任务不在 history 且服务可达: 可能已被清空, 检查输出目录兜底
+            continue
+        entry = h[pid]
+        status = entry.get('status', {})
+        s = status.get('status_str', '')
+        if args.watch:
+            for m in status.get('messages', []):
+                if m[0] == 'progress':
+                    pct = int(m[1]['value'] / max(m[1]['max'], 1) * 100)
+                    if pct > last_pct:
+                        print(f'  采样进度 {pct}%')
+                        last_pct = pct
+        if s == 'success':
+            elapsed = int(time.time() - start)
+            print(f'\n✅ 生成成功! 耗时 {elapsed}s')
+            report_video(find_video(entry))
+            sys.exit(0)
+        elif s == 'error':
+            print('\n❌ 生成失败:')
+            print(json.dumps(status, ensure_ascii=False)[:1500])
+            sys.exit(1)
+        # 超时处理: 任务可能只是慢 (GPU 满载时 HTTP 也慢), 不立即放弃
+        if time.time() - start >= args.timeout:
+            print(f'\n⏳ 轮询超时 ({args.timeout}s), 检查输出目录等待已提交的任务...')
+            deadline = time.time() + 1800
+            while time.time() < deadline:
+                try:
+                    h2 = get(f'{BASE}/history/{pid}', timeout=30)
+                    if pid in h2 and h2[pid].get('status', {}).get('status_str') == 'success':
+                        print('\n✅ 生成成功 (超时后确认)!')
+                        report_video(find_video(h2[pid]))
+                        sys.exit(0)
+                except Exception:
+                    pass
+                fv = [f for f in os.listdir(OUTPUT_DIR)
+                      if f.startswith(args.prefix) and f.endswith('.mp4')]
+                if fv:
+                    newest = max(os.path.getmtime(os.path.join(OUTPUT_DIR, f)) for f in fv)
+                    if time.time() - newest < 30:
+                        print('\n✅ 输出目录发现新视频 (超时后确认)!')
+                        report_video([(f, '', 'output') for f in fv])
+                        sys.exit(0)
+                time.sleep(20)
+            print('❌ 超时且输出目录无新视频')
+            sys.exit(4)
+
+if __name__ == '__main__':
+    main()
