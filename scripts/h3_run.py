@@ -14,6 +14,7 @@ MiniMax H3 会话直控生成脚本
   python h3_run.py --last-frame D:\b.png    # 尾帧图
   python h3_run.py --keyframe D:\c.png:24   # 关键帧图 (帧号), 可重复
   python h3_run.py --ref D:\s1.png --ref D:\s2.png   # 场景参考图, 可重复 (可与首尾帧/关键帧混用)
+  python h3_run.py --negative "模糊, 低质量"          # 负面提示词 (追加为 "--" 段)
 退出码: 0 成功 / 2 服务无法启动（--require-ready 下表示服务未就绪）
         / 1 提交失败 / 3 服务崩溃 / 4 超时
 """
@@ -147,11 +148,10 @@ def apply_images(prompt, args, obj_info):
     - 锚点类 (首帧/尾帧/关键帧): 统一走 MiniMaxH3AddGuide 链, 链尾接 BasicGuider
       (first_frame=frame_idx 0, last_frame=末帧, 其余关键帧按 frame_idx 串联)
     - 参考类 (refs): 替换为 MiniMaxH3ReferenceToVideo, prompt 用 <Picture i> 指代;
-      其 conditioning 接管 guider 的 positive, latent 仍由保留的 ImageToVideo 提供
-    # 两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 AddGuide 通道。
-    #   (有 refs 时: ReferenceToVideo 同时供 conditioning + latent, ImageToVideo 删除,
-    #    锚点图经 AddGuide 链从 ReferenceToVideo 起步 —— 官方 multiframe_reference 模板接线)
-    # 参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
+      其 conditioning 接管 guider 的 positive, latent 链 (latent/latent_image) 一并重接,
+      保留的 ImageToVideo 随即删除 (官方 multiframe_reference 模板接线)
+    两类同时给时: 参考图进 ref 槽位 (身份/风格/场景), 锚点类仍走 AddGuide 通道。
+    参考图总数 = refs + 锚点类图片数 (每个锚点图也占一个 ref 槽位), 上限 9。"""
     if not (args.first_frame or args.last_frame or args.keyframe or args.ref):
         return
     refs = args.ref or []
@@ -176,11 +176,12 @@ def apply_images(prompt, args, obj_info):
                        'inputs': {'image': upload_image(check_image(path))}}
         return [nid, 0]
 
-    # 锚点通道: 所有锚点图 (首帧/尾帧/关键帧) 统一走 AddGuide 链:
-    #   positive = [h3id, 0], latent = [h3id, 1]
-    #   (有 refs 时 h3id = ReferenceToVideo, 官方模板接线; 无 refs 时 = ImageToVideo)
+    # 锚点通道: ImageToVideo 保留 (first/last_frame 直接输入 + latent 来源),
+    # 所有锚点图 (首帧/尾帧/关键帧) 统一走 AddGuide 链:
+    #   positive = [h3id, 0] (ImageToVideo conditioning), latent = [h3id, 1]
     # 参考通道: ReferenceToVideo 纯 ref 槽位 (身份/风格/场景), 无 first/last_frame,
-    # 其 conditioning + latent 接管下游; 混合模式下 ImageToVideo 删除
+    # 其 conditioning + latent 链经下游重连接管 guider 的 positive 与采样 latent,
+    # 保留的 ImageToVideo 随即删除
     anchor_specs = []
     if args.first_frame:
         anchor_specs.append((args.first_frame, 0))
@@ -212,12 +213,11 @@ def apply_images(prompt, args, obj_info):
             inputs[key] = load(path)
         ref_nid = new_id()
         prompt[ref_nid] = {'class_type': 'MiniMaxH3ReferenceToVideo', 'inputs': inputs}
-        # 下游重连 (官方 multiframe_reference 模板接线, link 271/292/293/307/323):
-        # 有参考图时, conditioning 与 latent 一律改指向 ReferenceToVideo:
-        #   - positive/conditioning -> [ref_nid, 0]
-        #   - latent / latent_image -> [ref_nid, 1] (SamplerCustomAdvanced 的键是 latent_image)
-        # 原因: DiT 收到 ref_blocks 后按 ref 打包 latent (model.py _cond_video_rows),
-        # ImageToVideo 的 latent 缺少 ref 信息 -> patchify_video reshape 崩溃
+        # 下游重连: conditioning 类输入 (positive/conditioning) 与 latent 链
+        # (latent/latent_image) 一律改指向 ReferenceToVideo —— 官方 multiframe_reference
+        # 模板接线: ref 模式下 ReferenceToVideo 是唯一 conditioning + latent 来源,
+        # 保留的 ImageToVideo 随即删除 (AddGuide 的 latent 也接 ReferenceToVideo,
+        # 否则 DiT 收到缺 ref 信息的 latent 会 shape 崩溃)
         for nid, d in prompt.items():
             for k, v in d['inputs'].items():
                 if isinstance(v, list) and len(v) == 2 and v[0] == h3id:
@@ -225,13 +225,14 @@ def apply_images(prompt, args, obj_info):
                         d['inputs'][k] = [ref_nid, v[1]]
                     elif k in ('latent', 'latent_image'):
                         d['inputs'][k] = [ref_nid, v[1]]
-        # ImageToVideo 不再被消费 (锚点图走 AddGuide 链), 删除避免死节点;
-        # h 切到 ReferenceToVideo, 锚点链从 ref_nid 起步 (官方模板同款)
         del prompt[h3id]
         h3id, h = ref_nid, prompt[ref_nid]['inputs']
 
     if anchor_specs:
         length = h['length']
+        # latent 来源: 混合模式下用 ReferenceToVideo 的 latent (官方模板接线,
+        # 含 ref 信息); 纯参考模式 h 已是 ReferenceToVideo, 同样成立
+        latent_src = ref_nid if refs else h3id
         prev = [h3id, 0]
         for path, idx in anchor_specs:
             if idx is None:  # 尾帧: 取视频最后一帧 (length 已被 apply_overrides 覆盖)
@@ -241,7 +242,7 @@ def apply_images(prompt, args, obj_info):
             nid = new_id()
             prompt[nid] = {'class_type': 'MiniMaxH3AddGuide',
                            'inputs': {'positive': prev, 'vae': h['vae'],
-                                      'latent': [h3id, 1], 'image': None,
+                                      'latent': [latent_src, 1], 'image': None,
                                       'frame_idx': idx}}
             # image 的 LoadImage 在 AddGuide 节点之后建, 否则 new_id 冲突
             # (load 内部 new_id 会拿到同一个 nid, 被 AddGuide 节点覆盖)
@@ -260,8 +261,8 @@ def apply_overrides(prompt, args):
         ct, inp = data['class_type'], data['inputs']
         if ct in ('MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo'):
             if args.prompt:    inp['prompt'] = args.prompt
-            if args.width:     inp['width'] = args.width
-            if args.height:    inp['height'] = args.height
+            if args.width:     inp['width'] = (args.width + 31) // 32 * 32
+            if args.height:    inp['height'] = (args.height + 31) // 32 * 32
             if args.length:    inp['length'] = args.length
         elif ct == 'LoraLoader':
             if args.lora_strength is not None:
@@ -282,10 +283,12 @@ def apply_overrides(prompt, args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--prompt', default=None, help='视频内容描述')
+    ap.add_argument('--negative', default=None,
+                    help='负面提示词 (H3 无独立负面节点, 以 "\\n\\n--\\n\\n" 段追加到 prompt 末尾)')
     ap.add_argument('--require-ready', action='store_true',
                     help='服务未就绪时退出，不自动启动 ComfyUI')
-    ap.add_argument('--width', type=int, default=None, help='宽度 (默认 768)')
-    ap.add_argument('--height', type=int, default=None, help='高度 (默认 432)')
+    ap.add_argument('--width', type=int, default=None, help='宽度 (默认 768, 自动吸附到 32 的倍数)')
+    ap.add_argument('--height', type=int, default=None, help='高度 (默认 432, 自动吸附到 32 的倍数)')
     ap.add_argument('--length', type=int, default=None, help='帧数 (默认 56 = 2.3s@24fps)')
     ap.add_argument('--seed', type=int, default=None)
     ap.add_argument('--steps', type=int, default=None, help='采样步数 (默认 18)')
@@ -320,6 +323,9 @@ def main():
         wf = json.load(f)
     obj_info = get(f'{BASE}/object_info')
     prompt = ui_to_api(wf, obj_info)
+    # 负面提示词: H3 无独立负面节点, 追加为 "--" 分隔段 (官方负面写法惯例)
+    if args.negative and args.negative.strip():
+        args.prompt = (args.prompt or '') + '\n\n--\n\n' + args.negative.strip()
     apply_overrides(prompt, args)
     # 解析 --keyframe PATH:IDX (Windows 盘符含冒号, 从右侧切分)
     keyframes = []
